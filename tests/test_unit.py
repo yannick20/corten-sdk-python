@@ -239,3 +239,174 @@ async def test_user_only_endpoint_raises_without_session() -> None:
         with pytest.raises(CortenError) as exc_info:
             await corten.auth.sessions()
         assert exc_info.value.status == 401
+
+
+async def test_cron_module_uses_console_token_and_data_plane_api_key() -> None:
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (request.method, str(request.url), request.headers.get("Authorization", ""))
+        )
+        if request.url.path == "/console/cron":
+            return httpx.Response(
+                201,
+                json={
+                    "data": {
+                        "id": "job-1",
+                        "name": "nightly",
+                        "schedule": "0 3 * * *",
+                        "target_type": "http",
+                        "target_url": "https://example.com/hook",
+                        "target_function": None,
+                        "http_method": "POST",
+                        "has_headers": True,
+                        "payload": {},
+                        "timeout_ms": 10000,
+                        "max_retries": 3,
+                        "enabled": True,
+                        "next_run_at": "2026-12-04T03:00:00Z",
+                        "last_run_at": None,
+                        "last_status": None,
+                        "created_at": "2026-12-03T00:00:00Z",
+                        "updated_at": "2026-12-03T00:00:00Z",
+                    }
+                },
+            )
+        if request.url.path == "/v1/cron/nightly/trigger":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "run-1",
+                        "job_id": "job-1",
+                        "status": "success",
+                        "attempt": 1,
+                        "http_status": 200,
+                        "duration_ms": 42,
+                        "response_preview": "pong",
+                        "error_message": None,
+                        "started_at": "2026-12-03T00:00:00Z",
+                        "finished_at": "2026-12-03T00:00:00Z",
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error": "not_found", "message": "nope"})
+
+    async with init(
+        url="http://example.test",
+        api_key="corten_k",
+        transport=httpx.MockTransport(handler),
+    ) as corten:
+        # Sans console token → CortenError avant tout appel HTTP
+        with pytest.raises(CortenError):
+            await corten.cron.create(
+                "proj-1",
+                name="nightly",
+                schedule="0 3 * * *",
+                target_url="https://example.com/hook",
+            )
+
+        corten.set_console_token("console_jwt")
+        job = await corten.cron.create(
+            "proj-1",
+            name="nightly",
+            schedule="0 3 * * *",
+            target_url="https://example.com/hook",
+            headers={"X-Secret": "v"},
+        )
+        assert job.id == "job-1"
+
+        run = await corten.cron.trigger_server("nightly")
+        assert run.status == "success"
+
+    method_console, url_console, auth_console = seen[0]
+    assert method_console == "POST"
+    assert url_console == "http://example.test/console/cron?project=proj-1"
+    assert auth_console == "Bearer console_jwt"
+
+    method_server, url_server, auth_server = seen[-1]
+    assert method_server == "POST"
+    assert url_server == "http://example.test/v1/cron/nightly/trigger"
+    assert auth_server == "Bearer corten_k"
+
+
+async def test_functions_module_deploy_invoke_and_secrets() -> None:
+    seen: list[tuple[str, str, str, bytes | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                request.method,
+                str(request.url),
+                request.headers.get("Authorization", ""),
+                request.read(),
+            )
+        )
+        if request.method == "PUT" and request.url.path == "/console/functions/hello":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "fn-1",
+                        "name": "hello",
+                        "version": 1,
+                        "verify_jwt": True,
+                        "timeout_ms": 5000,
+                        "secret_keys": [],
+                        "enabled": True,
+                        "created_at": "2026-12-03T00:00:00Z",
+                        "updated_at": "2026-12-03T00:00:00Z",
+                    }
+                },
+            )
+        if request.method == "PUT" and request.url.path == "/console/functions/hello/secrets":
+            return httpx.Response(204)
+        if request.url.path == "/v1/functions/hello":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": 200,
+                        "body": {"echo": "hi"},
+                        "duration_ms": 3,
+                        "logs": ["invoked"],
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error": "not_found", "message": "nope"})
+
+    async with init(
+        url="http://example.test",
+        api_key="corten_k",
+        transport=httpx.MockTransport(handler),
+    ) as corten:
+        corten.set_console_token("console_jwt")
+        fn = await corten.functions.deploy(
+            "proj-1",
+            "hello",
+            code="function handler(req, ctx) { return { status: 200, body: req.body }; }",
+        )
+        assert fn.version == 1
+
+        await corten.functions.set_secrets("proj-1", "hello", {"API_KEY": "s3cret"})
+
+        res = await corten.functions.invoke("hello", {"name": "hi"})
+        assert res.body == {"echo": "hi"}
+        assert res.logs == ["invoked"]
+
+    deploy_method, deploy_url, deploy_auth, deploy_body = seen[0]
+    assert deploy_method == "PUT"
+    assert deploy_url == "http://example.test/console/functions/hello?project=proj-1"
+    assert deploy_auth == "Bearer console_jwt"
+    assert b"handler" in (deploy_body or b"")
+
+    secrets_method, secrets_url, _, secrets_body = seen[1]
+    assert secrets_method == "PUT"
+    assert secrets_url == "http://example.test/console/functions/hello/secrets?project=proj-1"
+    assert b"s3cret" in (secrets_body or b"")
+
+    invoke_method, invoke_url, invoke_auth, _ = seen[2]
+    assert invoke_method == "POST"
+    assert invoke_url == "http://example.test/v1/functions/hello"
+    assert invoke_auth == "Bearer corten_k"

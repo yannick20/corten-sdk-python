@@ -7,8 +7,10 @@ from types import TracebackType
 import httpx
 
 from .auth import AuthListener, AuthModule
+from .cron import CronJob, CronModule, CronRun
 from .data import CollectionQuery, CollectionRef, DataModule, build_docs_query_string
 from .errors import CortenError
+from .functions import EdgeFunction, FunctionsModule, InvokeFunctionResult
 from .http_transport import HttpTransport
 from .messaging import MessagingModule
 from .models import (
@@ -82,6 +84,13 @@ class AsyncCortenClient:
         self.messaging = MessagingModule(self._http, self.realtime)
         self.push = PushModule(self._http)
         self.storage = StorageModule(self._http)
+        self._console_jwt: str | None = None
+        self.cron = CronModule(self._http, lambda: self._console_jwt)
+        self.functions = FunctionsModule(self._http, lambda: self._console_jwt)
+
+    def set_console_token(self, token: str | None) -> None:
+        """Définit le JWT Console (niveau 1) — requis par ``cron`` et ``functions``."""
+        self._console_jwt = token
 
     async def healthz(self) -> str:
         raw = await self._http.request_bytes("/healthz", auth="none")
