@@ -12,6 +12,7 @@ from .webhooks import WebhookDelivery, WebhookEndpoint, WebhookSecret, WebhooksM
 from .data import CollectionQuery, CollectionRef, DataModule, build_docs_query_string
 from .errors import CortenError
 from .functions import EdgeFunction, FunctionsModule, InvokeFunctionResult
+from .inapp import InAppCampaign, InAppMessage, InAppModule
 from .http_transport import HttpTransport
 from .messaging import MessagingModule
 from .models import (
@@ -88,6 +89,7 @@ class AsyncCortenClient:
         self._console_jwt: str | None = None
         self.cron = CronModule(self._http, lambda: self._console_jwt)
         self.webhooks = WebhooksModule(self._http, lambda: self._console_jwt)
+        self.inapp = InAppModule(self._http, lambda: self._console_jwt)
         self.functions = FunctionsModule(self._http, lambda: self._console_jwt)
 
     def set_console_token(self, token: str | None) -> None:
@@ -156,6 +158,9 @@ __all__ = [
     "DataModule",
     "DeviceMetadata",
     "Document",
+    "InAppCampaign",
+    "InAppMessage",
+    "InAppModule",
     "MemorySessionStorage",
     "MessageReceipt",
     "MessagingModule",
